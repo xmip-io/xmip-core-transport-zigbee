@@ -268,8 +268,8 @@ impl Transport for ZigbeeTransport {
     }
 
     /// Nothing on the air is not an error: an empty vector. The APS
-    /// acknowledgement waits for the receive cycle: sent on accepted,
-    /// withheld on refused.
+    /// acknowledgement waits for the receive cycle: sent on accepted and
+    /// on refused, which APS cannot say otherwise; withheld on failed.
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         Ok(self.receive_one()?.into_iter().collect())
     }
