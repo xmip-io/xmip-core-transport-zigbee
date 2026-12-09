@@ -18,7 +18,7 @@ use crate::reassembly::Reassembly;
 /// The receiving node in-process: what the sender transmits, the node
 /// reassembles and acknowledges, and the acknowledgement is what the
 /// sender receives next, from the short address it sent to.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LoopbackRadio {
     node: Mutex<Reassembly>,
     to_sender: Mutex<VecDeque<Heard>>,

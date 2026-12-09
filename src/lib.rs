@@ -53,11 +53,13 @@ mod loopback;
 pub mod reassembly;
 
 #[cfg(feature = "default")]
-use std::sync::{Arc, Mutex};
+use std::fmt;
+#[cfg(feature = "default")]
+use std::sync::Arc;
+#[cfg(feature = "default")]
+use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(feature = "default")]
 use std::time::Duration;
-#[cfg(feature = "default")]
-use xcore::lock::Locked;
 
 #[cfg(feature = "default")]
 use codec::hex::prefixed_number;
@@ -103,10 +105,28 @@ pub struct ZigbeeTransport {
     cluster: u16,
     destination: u16,
     /// The APS counter, shared by every clone: a transmission is known by it.
-    counter: Arc<Mutex<u8>>,
+    counter: Arc<AtomicU8>,
     timeout: Duration,
     /// Set on a loopback: the radio holds what the node took.
     loopback: Option<Arc<LoopbackRadio>>,
+}
+
+/// The radio shown by its name.
+#[cfg(feature = "default")]
+impl fmt::Debug for ZigbeeTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZigbeeTransport")
+            .field("radio", &self.radio.name())
+            .field("address", &self.address)
+            .field("endpoint", &self.endpoint)
+            .field("profile", &self.profile)
+            .field("cluster", &self.cluster)
+            .field("destination", &self.destination)
+            .field("counter", &self.counter)
+            .field("timeout", &self.timeout)
+            .field("loopback", &self.loopback)
+            .finish()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -122,7 +142,7 @@ impl ZigbeeTransport {
             profile: PROFILE,
             cluster: CLUSTER,
             destination: 0x0000,
-            counter: Arc::new(Mutex::new(0)),
+            counter: Arc::new(AtomicU8::new(0)),
             timeout: TIMEOUT,
             loopback: None,
         }
@@ -153,11 +173,9 @@ impl ZigbeeTransport {
         ))
     }
 
+    /// The next APS counter, wrapping past the last.
     fn next_counter(&self) -> u8 {
-        let mut counter = self.counter.locked();
-        let next = *counter;
-        *counter = counter.wrapping_add(1);
-        next
+        self.counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Send `bytes` to `destination` as one transmission and wait for its
@@ -354,6 +372,7 @@ mod tests {
     use super::*;
     use net::ieee802154::Heard;
     use std::collections::VecDeque;
+    use std::sync::Mutex;
     use transport::payload::{edge_payloads, patterned};
 
     /// The shapes a protocol breaks on, as the System Tests list them, up to

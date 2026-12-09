@@ -202,7 +202,8 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
         return Ok(vec![Frame::data(header.clone(), None, bytes)?]);
     }
     ceiling::within(bytes.len(), MAX_STREAM, "a fragmented transmission carries")?;
-    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK)).unwrap_or(u8::MAX);
+    let over = || protocol_error("more blocks than one byte counts");
+    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK)).map_err(|_| over())?;
     bytes
         .chunks(MAX_BLOCK)
         .enumerate()
@@ -211,7 +212,7 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
                 Fragment::First { count }
             } else {
                 Fragment::Block {
-                    index: u8::try_from(index).unwrap_or(u8::MAX),
+                    index: u8::try_from(index).map_err(|_| over())?,
                 }
             };
             Frame::data(header.clone(), Some(fragment), block)
@@ -250,9 +251,7 @@ mod tests {
 
     #[test]
     fn a_fragmented_transmission_counts_its_blocks_in_the_first() {
-        let long: Vec<u8> = (0..250u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = transport::payload::patterned(250);
         let frames = frames(&header(), &long).expect("frames");
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].fragment, Some(Fragment::First { count: 3 }));

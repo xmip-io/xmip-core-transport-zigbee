@@ -120,9 +120,7 @@ mod tests {
     #[test]
     fn blocks_come_back_together_and_the_last_is_acknowledged() {
         let mut node = Reassembly::new();
-        let long: Vec<u8> = (0..300u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = transport::payload::patterned(300);
         let frames = frame::frames(&header(), &long).expect("frames");
         for frame in &frames[..frames.len() - 1] {
             let response = node.handle(frame).expect("block");
