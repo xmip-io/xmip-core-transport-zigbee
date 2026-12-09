@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn zigbee_declares_its_settings_and_reads_through_them() {
-        assert_eq!(ZigbeeTransport::SETTINGS.problems(), Vec::<String>::new());
+        ZigbeeTransport::SETTINGS.assert_sound();
         let given = [
             ("short_address".to_string(), Given::Integer(0x1a2b)),
             ("cluster".to_string(), Given::Integer(0x0006)),
