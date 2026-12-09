@@ -223,10 +223,6 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the frames it built, where a wrong index fails the test"
-)]
 mod tests {
     use std::assert_matches;
 
