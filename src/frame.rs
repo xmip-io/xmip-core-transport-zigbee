@@ -154,17 +154,19 @@ impl Frame {
             return Err(protocol_error("more than the MAC carries"));
         }
         let cut = || protocol_error("a frame cut off inside its headers");
-        let (nwk, rest) = bytes.split_at_checked(NWK_HEADER).ok_or_else(cut)?;
+        // Each header an array: its fields are read at indices the compiler
+        // checks.
+        let (nwk, rest) = bytes.split_first_chunk::<NWK_HEADER>().ok_or_else(cut)?;
         if nwk[..2] != NWK_DATA {
             return Err(protocol_error("a network frame that is not data"));
         }
-        let (aps, rest) = rest.split_at_checked(APS_HEADER).ok_or_else(cut)?;
+        let (aps, rest) = rest.split_first_chunk::<APS_HEADER>().ok_or_else(cut)?;
         let control = aps[0];
         let (fragment, payload) = if control & APS_EXTENDED != 0 {
-            let (extended, payload) = rest.split_at_checked(2).ok_or_else(cut)?;
-            let fragment = match extended[0] & 0x03 {
-                FRAGMENT_FIRST => Fragment::First { count: extended[1] },
-                FRAGMENT_OTHER => Fragment::Block { index: extended[1] },
+            let (&[code, number], payload) = rest.split_first_chunk::<2>().ok_or_else(cut)?;
+            let fragment = match code & 0x03 {
+                FRAGMENT_FIRST => Fragment::First { count: number },
+                FRAGMENT_OTHER => Fragment::Block { index: number },
                 other => {
                     return Err(protocol_error(format!(
                         "a fragmentation code Zigbee does not use: {other}"
@@ -202,18 +204,18 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
         return Ok(vec![Frame::data(header.clone(), None, bytes)?]);
     }
     ceiling::within(bytes.len(), MAX_STREAM, "a fragmented transmission carries")?;
-    let over = || protocol_error("more blocks than one byte counts");
-    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK)).map_err(|_| over())?;
+    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK))
+        .map_err(|e| protocol_error(format!("more blocks than one byte counts: {e}")))?;
+    // As many blocks as `count`, which is within one byte: every block has
+    // its index.
     bytes
         .chunks(MAX_BLOCK)
-        .enumerate()
-        .map(|(index, block)| {
+        .zip(0..=u8::MAX)
+        .map(|(block, index)| {
             let fragment = if index == 0 {
                 Fragment::First { count }
             } else {
-                Fragment::Block {
-                    index: u8::try_from(index).map_err(|_| over())?,
-                }
+                Fragment::Block { index }
             };
             Frame::data(header.clone(), Some(fragment), block)
         })
@@ -221,7 +223,13 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads the frames it built, where a wrong index fails the test"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn header() -> Header {
@@ -264,7 +272,7 @@ mod tests {
         assert_eq!(Frame::decode(&bytes).expect("decode"), frames[0]);
         let whole = super::frames(&header(), &[0; MAX_UNFRAGMENTED]).expect("whole");
         assert_eq!(whole.len(), 1);
-        assert!(whole[0].fragment.is_none());
+        assert_matches!(whole[0].fragment, None);
         assert_eq!(
             super::frames(&header(), &[]).expect("empty")[0].payload,
             b""
@@ -273,19 +281,24 @@ mod tests {
 
     #[test]
     fn what_the_mac_will_not_carry_is_refused() {
-        assert!(Frame::data(header(), None, &[0; MAX_UNFRAGMENTED + 1]).is_err());
+        assert_matches!(
+            Frame::data(header(), None, &[0; MAX_UNFRAGMENTED + 1]),
+            Err(_)
+        );
         let first = Some(Fragment::First { count: 1 });
-        assert!(Frame::data(header(), first, &[0; MAX_BLOCK + 1]).is_err());
-        assert!(frames(&header(), &vec![0; MAX_STREAM]).is_ok());
-        assert!(frames(&header(), &vec![0; MAX_STREAM + 1]).is_err());
+        assert_matches!(Frame::data(header(), first, &[0; MAX_BLOCK + 1]), Err(_));
+        let most = frames(&header(), &vec![0; MAX_STREAM]).expect("the most");
+        let last = most.last().map(|frame| frame.fragment);
+        assert_eq!(last, Some(Some(Fragment::Block { index: 254 })));
+        assert_matches!(frames(&header(), &vec![0; MAX_STREAM + 1]), Err(_));
         let bytes = Frame::data(header(), first, b"x").expect("frame").encode();
-        assert!(Frame::decode(&bytes[..12]).is_err(), "cut off");
-        assert!(Frame::decode(&[0; MAX_NPDU + 1]).is_err(), "too long");
+        assert_matches!(Frame::decode(&bytes[..12]), Err(_), "cut off");
+        assert_matches!(Frame::decode(&[0; MAX_NPDU + 1]), Err(_), "too long");
         let mut bad = bytes.clone();
         bad[0] = 0x09;
-        assert!(Frame::decode(&bad).is_err(), "a command frame");
+        assert_matches!(Frame::decode(&bad), Err(_), "a command frame");
         let mut bad = bytes;
         bad[16] = 0x03;
-        assert!(Frame::decode(&bad).is_err(), "fragmentation code");
+        assert_matches!(Frame::decode(&bad), Err(_), "fragmentation code");
     }
 }

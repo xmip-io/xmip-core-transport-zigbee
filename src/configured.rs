@@ -26,13 +26,14 @@ impl Configured for ZigbeeTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let sixteen = |name, held: u16| {
             settings.optional_integer(name).map_or(Ok(held), |value| {
-                u16::try_from(value).map_err(|_| protocol_error(format!("a {name} over 0xffff")))
+                u16::try_from(value)
+                    .map_err(|e| protocol_error(format!("a {name} over 0xffff: {e}")))
             })
         };
         // A Receive Location names no profile or cluster: it takes what is
         // sent to it, so it keeps the node's own.
         let short_address = u16::try_from(settings.integer("short_address"))
-            .map_err(|_| protocol_error("a short address over 0xfff7"))?;
+            .map_err(|e| protocol_error(format!("a short address over 0xfff7: {e}")))?;
         let named = Target::bare(address);
         let radio: Arc<dyn Radio> = match named.authority() {
             "loopback" => Arc::new(LoopbackRadio::new()),
@@ -53,6 +54,8 @@ impl Configured for ZigbeeTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::declaration::TIMEOUT;
     use xcore::settings::{Applies, Given};
@@ -74,7 +77,10 @@ mod tests {
         assert!(refused.message.contains("cluster"), "{}", refused.message);
         // No interface of the name, no 802.15.4 sockets, or one whose own
         // short address is not 0x1a2b: each refused.
-        assert!(ZigbeeTransport::open("wpan0", Applies::Send, &given[..1]).is_err());
+        assert_matches!(
+            ZigbeeTransport::open("wpan0", Applies::Send, &given[..1]),
+            Err(_)
+        );
     }
 
     #[test]
@@ -90,6 +96,6 @@ mod tests {
             ZigbeeTransport::open("zigbee://loopback", Applies::Send, &given).expect("built");
         assert_eq!((coordinator.destination, coordinator.endpoint), (0, 1));
         let bad = ZigbeeTransport::open("zigbee://loopback/two", Applies::Send, &given);
-        assert!(bad.is_err(), "not a node");
+        assert_matches!(bad, Err(_), "not a node");
     }
 }

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: NWK and APS frames.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive over Zigbee. One APS data frame is one Stream where
 //! it fits; a longer Stream is a fragmented transmission — numbered blocks
@@ -166,10 +168,12 @@ impl ZigbeeTransport {
     /// `0x0000/1`, the first endpoint where it names none.
     fn node_and_endpoint(path: &str) -> Result<(u16, u8)> {
         let (address, endpoint) = path.split_once('/').unwrap_or((path, "1"));
-        let refused = || protocol_error(format!("{path:?} is not a node and endpoint"));
+        let refused = |why: &dyn fmt::Display| {
+            protocol_error(format!("{path:?} is not a node and endpoint: {why}"))
+        };
         Ok((
-            prefixed_number(address).map_err(|_| refused())?,
-            endpoint.parse().map_err(|_| refused())?,
+            prefixed_number(address).map_err(|e| refused(&e))?,
+            endpoint.parse().map_err(|e| refused(&e))?,
         ))
     }
 
@@ -222,7 +226,7 @@ impl ZigbeeTransport {
             return Ok(None);
         };
         loop {
-            let response = node.handle(&Frame::decode(&heard.payload)?)?;
+            let response = node.handle(Frame::decode(&heard.payload)?)?;
             if let Some((header, payload)) = response.complete {
                 let acknowledgement = if response.acks.is_empty() {
                     Acknowledgement::at_most_once(AT_MOST_ONCE)
@@ -245,7 +249,7 @@ impl ZigbeeTransport {
                 let sender = format!("{:#06x}", header.source);
                 return Ok(Some(
                     Arrived::whole(self.arrival(&header), payload, acknowledgement)
-                        .from_peer_mac(&sender),
+                        .observing_peer_mac(&sender),
                 ));
             }
             for ack in &response.acks {
@@ -350,7 +354,7 @@ impl Loopback for ZigbeeTransport {
                     .take()
                     .ok_or_else(|| protocol_error("no transmission completed"))?;
                 let sender = format!("{:#06x}", header.source);
-                Ok(Taken::new(transport.arrival(&header), bytes).from_peer_mac(&sender))
+                Ok(Taken::new(transport.arrival(&header), bytes).observing_peer_mac(&sender))
             },
         )))
     }
@@ -369,11 +373,14 @@ impl Loopback for ZigbeeTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use net::ieee802154::Heard;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use transport::payload::{edge_payloads, patterned};
+    use xcore::lock::Locked;
 
     /// The shapes a protocol breaks on, as the System Tests list them, up to
     /// the ceiling and one over it.
@@ -398,7 +405,7 @@ mod tests {
         let long = vec![7; 1000];
         assert_eq!(loopback.round(&long).expect("blocks").bytes, long);
         assert_eq!(loopback.ceiling(), Some(24_990));
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.refuses(b"anything"), None);
         assert_eq!(loopback.name(), "zigbee");
         assert!(loopback.directions().receives() && loopback.directions().sends());
         assert!(loopback.claims().is_none());
@@ -431,8 +438,8 @@ mod tests {
         let (header, bytes) = radio.take().expect("taken");
         assert_eq!((header.destination, header.endpoint), (7, 3));
         assert_eq!(bytes, b"on");
-        assert!(loopback.send("zigbee://loopback/seven", b"x").is_err());
-        assert!(loopback.send("zigbee://loopback/0x0007/x", b"x").is_err());
+        assert_matches!(loopback.send("zigbee://loopback/seven", b"x"), Err(_));
+        assert_matches!(loopback.send("zigbee://loopback/0x0007/x", b"x"), Err(_));
     }
 
     #[test]
@@ -451,9 +458,14 @@ mod tests {
                 "air"
             }
             fn transmit(&self, destination: u16, frame: &[u8]) -> Result<()> {
-                assert_eq!(destination, if self.1 { 0x1a2b } else { 0 }, "one hop");
+                let hop = if self.1 { 0x1a2b } else { 0 };
+                if destination != hop {
+                    return Err(protocol_error(format!(
+                        "a frame to {destination}, not one hop"
+                    )));
+                }
                 let queue = if self.1 { &self.0.down } else { &self.0.up };
-                queue.lock().expect("lock").push_back(Heard {
+                queue.locked().push_back(Heard {
                     source: self.2,
                     payload: frame.to_vec(),
                 });
@@ -463,8 +475,9 @@ mod tests {
                 let queue = if self.1 { &self.0.up } else { &self.0.down };
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    if let Some(heard) = queue.lock().expect("lock").pop_front() {
-                        return Ok(Some(heard));
+                    let heard = queue.locked().pop_front();
+                    if heard.is_some() {
+                        return Ok(heard);
                     }
                     if std::time::Instant::now() > deadline {
                         return Ok(None);
