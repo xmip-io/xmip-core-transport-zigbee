@@ -6,6 +6,8 @@
 //! block's number field carries the count of blocks; every other block's
 //! carries its index.
 
+use std::borrow::Cow;
+
 use net::ceiling;
 use transport::error::{Result, protocol_error};
 
@@ -16,6 +18,9 @@ pub const MAX_NPDU: usize = net::ieee802154::MAX_PAYLOAD;
 const NWK_HEADER: usize = 8;
 /// The APS header of a data frame without the extended header.
 const APS_HEADER: usize = 8;
+/// The most a frame carries beside its payload: both headers and the
+/// extended header.
+const HEADERS: usize = NWK_HEADER + APS_HEADER + 2;
 /// What one unfragmented data frame carries.
 pub const MAX_UNFRAGMENTED: usize = MAX_NPDU - NWK_HEADER - APS_HEADER;
 /// What one block of a fragmented transmission carries: two bytes less, for
@@ -38,7 +43,7 @@ const FRAGMENT_FIRST: u8 = 0x01;
 const FRAGMENT_OTHER: u8 = 0x02;
 
 /// Where a frame goes, from where, and on what: the two headers' names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub destination: u16,
     pub source: u16,
@@ -57,24 +62,25 @@ pub enum Fragment {
     Block { index: u8 },
 }
 
-/// One frame.
+/// One frame, its payload a view of the bytes it was built from or read
+/// from, owned only where it is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
+pub struct Frame<'a> {
     pub header: Header,
     /// An APS acknowledgement rather than data.
     pub ack: bool,
     /// Data that asks to be acknowledged.
     pub ack_request: bool,
     pub fragment: Option<Fragment>,
-    pub payload: Vec<u8>,
+    pub payload: Cow<'a, [u8]>,
 }
 
-impl Frame {
+impl<'a> Frame<'a> {
     /// A data frame, refusing what the MAC will not carry.
     ///
     /// # Errors
     /// More than [`MAX_UNFRAGMENTED`] whole, or [`MAX_BLOCK`] in a block.
-    pub fn data(header: Header, fragment: Option<Fragment>, payload: &[u8]) -> Result<Self> {
+    pub fn data(header: Header, fragment: Option<Fragment>, payload: &'a [u8]) -> Result<Self> {
         let limit = if fragment.is_some() {
             MAX_BLOCK
         } else {
@@ -88,31 +94,32 @@ impl Frame {
             ack: false,
             ack_request: true,
             fragment,
-            payload: payload.to_vec(),
+            payload: Cow::Borrowed(payload),
         })
     }
 
     /// The acknowledgement of a frame: back the way it came, under the same
     /// counter, naming the same block.
     #[must_use]
-    pub fn acknowledging(&self) -> Self {
-        Self {
+    pub const fn acknowledging(&self) -> Frame<'static> {
+        Frame {
             header: Header {
                 destination: self.header.source,
                 source: self.header.destination,
-                ..self.header.clone()
+                ..self.header
             },
             ack: true,
             ack_request: false,
             fragment: self.fragment,
-            payload: Vec::new(),
+            payload: Cow::Borrowed(&[]),
         }
     }
 
-    /// The frame as the radio carries it.
+    /// The frame as the radio carries it, in one buffer of its size.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = NWK_DATA.to_vec();
+        let mut out = Vec::with_capacity(self.payload.len().saturating_add(HEADERS));
+        out.extend_from_slice(&NWK_DATA);
         out.extend_from_slice(&self.header.destination.to_le_bytes());
         out.extend_from_slice(&self.header.source.to_le_bytes());
         out.push(30);
@@ -149,7 +156,7 @@ impl Frame {
     /// More than the MAC carries, a frame cut off inside its headers, a
     /// network frame that is not data, or a fragmentation code Zigbee does
     /// not use.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_NPDU {
             return Err(protocol_error("more than the MAC carries"));
         }
@@ -189,19 +196,20 @@ impl Frame {
             ack: control & 0x03 == APS_TYPE_ACK,
             ack_request: control & APS_ACK_REQUEST != 0,
             fragment,
-            payload: payload.to_vec(),
+            payload: Cow::Borrowed(payload),
         })
     }
 }
 
-/// `bytes` as the frames of one transmission under `header`: one data frame
-/// where it fits, else the blocks of a fragmented transmission.
+/// `bytes` as the frames of one transmission under `header`, each a view of
+/// its block: one data frame where it fits, else the blocks of a fragmented
+/// transmission.
 ///
 /// # Errors
 /// More than [`MAX_STREAM`], which is more blocks than one byte counts.
-pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
+pub fn frames<'a>(header: &Header, bytes: &'a [u8]) -> Result<Vec<Frame<'a>>> {
     if bytes.len() <= MAX_UNFRAGMENTED {
-        return Ok(vec![Frame::data(header.clone(), None, bytes)?]);
+        return Ok(vec![Frame::data(*header, None, bytes)?]);
     }
     ceiling::within(bytes.len(), MAX_STREAM, "a fragmented transmission carries")?;
     let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK))
@@ -217,7 +225,7 @@ pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
             } else {
                 Fragment::Block { index }
             };
-            Frame::data(header.clone(), Some(fragment), block)
+            Frame::data(*header, Some(fragment), block)
         })
         .collect()
 }
@@ -271,7 +279,7 @@ mod tests {
         assert_matches!(whole[0].fragment, None);
         assert_eq!(
             super::frames(&header(), &[]).expect("empty")[0].payload,
-            b""
+            &b""[..]
         );
     }
 
@@ -283,7 +291,8 @@ mod tests {
         );
         let first = Some(Fragment::First { count: 1 });
         assert_matches!(Frame::data(header(), first, &[0; MAX_BLOCK + 1]), Err(_));
-        let most = frames(&header(), &vec![0; MAX_STREAM]).expect("the most");
+        let stream = vec![0; MAX_STREAM];
+        let most = frames(&header(), &stream).expect("the most");
         let last = most.last().map(|frame| frame.fragment);
         assert_eq!(last, Some(Some(Fragment::Block { index: 254 })));
         assert_matches!(frames(&header(), &vec![0; MAX_STREAM + 1]), Err(_));

@@ -164,7 +164,15 @@ impl ZigbeeTransport {
     /// `zigbee://<radio>/<address>/<endpoint>`.
     #[must_use]
     pub fn origin(&self, address: u16, endpoint: u8) -> String {
-        format!("zigbee://{}/{address:#06x}/{endpoint}", self.radio.name())
+        self.origin_with(address, endpoint, format_args!(""))
+    }
+
+    /// The origin with `query` after it, written in one go.
+    fn origin_with(&self, address: u16, endpoint: u8, query: fmt::Arguments<'_>) -> String {
+        format!(
+            "zigbee://{}/{address:#06x}/{endpoint}{query}",
+            self.radio.name()
+        )
     }
 
     /// The node and endpoint a target's or an address's path names:
@@ -266,10 +274,11 @@ impl ZigbeeTransport {
     }
 
     fn arrival(&self, header: &Header) -> String {
-        format!(
-            "{}?cluster={:#06x}",
-            self.origin(header.source, header.endpoint),
-            header.cluster
+        let cluster = header.cluster;
+        self.origin_with(
+            header.source,
+            header.endpoint,
+            format_args!("?cluster={cluster:#06x}"),
         )
     }
 }
@@ -363,7 +372,7 @@ impl Loopback for ZigbeeTransport {
     }
 
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.clone().send(address, payload)
+        self.send(address, payload)
     }
 
     /// In order on one thread: the coordinator lives in the radio and

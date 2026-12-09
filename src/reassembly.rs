@@ -14,7 +14,7 @@ use crate::frame::{Fragment, Frame, Header};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Response {
     /// Acknowledgements for the sender, in order.
-    pub acks: Vec<Frame>,
+    pub acks: Vec<Frame<'static>>,
     /// A transmission that just completed: its header and its bytes.
     pub complete: Option<(Header, Vec<u8>)>,
 }
@@ -50,12 +50,13 @@ impl Reassembly {
         Self::default()
     }
 
-    /// One frame from the radio.
+    /// One frame from the radio, its payload copied once, into what keeps
+    /// it.
     ///
     /// # Errors
     /// A block of a transmission that did not start, a block beyond the
     /// count, or a first block while another transmission is under way.
-    pub fn handle(&mut self, frame: Frame) -> Result<Response> {
+    pub fn handle(&mut self, frame: Frame<'_>) -> Result<Response> {
         let mut response = Response::default();
         if frame.ack {
             return Ok(response);
@@ -67,6 +68,7 @@ impl Reassembly {
             payload,
             ..
         } = frame;
+        let payload = payload.into_owned();
         match fragment {
             None => self.complete.push_back((header, payload)),
             Some(Fragment::First { count }) => {
