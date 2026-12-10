@@ -6,6 +6,8 @@
 //! block's number field carries the count of blocks; every other block's
 //! carries its index.
 
+use std::borrow::Cow;
+
 use net::ceiling;
 use transport::error::{Result, protocol_error};
 
@@ -16,6 +18,9 @@ pub const MAX_NPDU: usize = net::ieee802154::MAX_PAYLOAD;
 const NWK_HEADER: usize = 8;
 /// The APS header of a data frame without the extended header.
 const APS_HEADER: usize = 8;
+/// The most a frame carries beside its payload: both headers and the
+/// extended header.
+const HEADERS: usize = NWK_HEADER + APS_HEADER + 2;
 /// What one unfragmented data frame carries.
 pub const MAX_UNFRAGMENTED: usize = MAX_NPDU - NWK_HEADER - APS_HEADER;
 /// What one block of a fragmented transmission carries: two bytes less, for
@@ -38,7 +43,7 @@ const FRAGMENT_FIRST: u8 = 0x01;
 const FRAGMENT_OTHER: u8 = 0x02;
 
 /// Where a frame goes, from where, and on what: the two headers' names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub destination: u16,
     pub source: u16,
@@ -57,24 +62,25 @@ pub enum Fragment {
     Block { index: u8 },
 }
 
-/// One frame.
+/// One frame, its payload a view of the bytes it was built from or read
+/// from, owned only where it is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
+pub struct Frame<'a> {
     pub header: Header,
     /// An APS acknowledgement rather than data.
     pub ack: bool,
     /// Data that asks to be acknowledged.
     pub ack_request: bool,
     pub fragment: Option<Fragment>,
-    pub payload: Vec<u8>,
+    pub payload: Cow<'a, [u8]>,
 }
 
-impl Frame {
+impl<'a> Frame<'a> {
     /// A data frame, refusing what the MAC will not carry.
     ///
     /// # Errors
     /// More than [`MAX_UNFRAGMENTED`] whole, or [`MAX_BLOCK`] in a block.
-    pub fn data(header: Header, fragment: Option<Fragment>, payload: &[u8]) -> Result<Self> {
+    pub fn data(header: Header, fragment: Option<Fragment>, payload: &'a [u8]) -> Result<Self> {
         let limit = if fragment.is_some() {
             MAX_BLOCK
         } else {
@@ -88,31 +94,32 @@ impl Frame {
             ack: false,
             ack_request: true,
             fragment,
-            payload: payload.to_vec(),
+            payload: Cow::Borrowed(payload),
         })
     }
 
     /// The acknowledgement of a frame: back the way it came, under the same
     /// counter, naming the same block.
     #[must_use]
-    pub fn acknowledging(&self) -> Self {
-        Self {
+    pub const fn acknowledging(&self) -> Frame<'static> {
+        Frame {
             header: Header {
                 destination: self.header.source,
                 source: self.header.destination,
-                ..self.header.clone()
+                ..self.header
             },
             ack: true,
             ack_request: false,
             fragment: self.fragment,
-            payload: Vec::new(),
+            payload: Cow::Borrowed(&[]),
         }
     }
 
-    /// The frame as the radio carries it.
+    /// The frame as the radio carries it, in one buffer of its size.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = NWK_DATA.to_vec();
+        let mut out = Vec::with_capacity(self.payload.len().saturating_add(HEADERS));
+        out.extend_from_slice(&NWK_DATA);
         out.extend_from_slice(&self.header.destination.to_le_bytes());
         out.extend_from_slice(&self.header.source.to_le_bytes());
         out.push(30);
@@ -149,22 +156,24 @@ impl Frame {
     /// More than the MAC carries, a frame cut off inside its headers, a
     /// network frame that is not data, or a fragmentation code Zigbee does
     /// not use.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_NPDU {
             return Err(protocol_error("more than the MAC carries"));
         }
         let cut = || protocol_error("a frame cut off inside its headers");
-        let (nwk, rest) = bytes.split_at_checked(NWK_HEADER).ok_or_else(cut)?;
+        // Each header an array: its fields are read at indices the compiler
+        // checks.
+        let (nwk, rest) = bytes.split_first_chunk::<NWK_HEADER>().ok_or_else(cut)?;
         if nwk[..2] != NWK_DATA {
             return Err(protocol_error("a network frame that is not data"));
         }
-        let (aps, rest) = rest.split_at_checked(APS_HEADER).ok_or_else(cut)?;
+        let (aps, rest) = rest.split_first_chunk::<APS_HEADER>().ok_or_else(cut)?;
         let control = aps[0];
         let (fragment, payload) = if control & APS_EXTENDED != 0 {
-            let (extended, payload) = rest.split_at_checked(2).ok_or_else(cut)?;
-            let fragment = match extended[0] & 0x03 {
-                FRAGMENT_FIRST => Fragment::First { count: extended[1] },
-                FRAGMENT_OTHER => Fragment::Block { index: extended[1] },
+            let (&[code, number], payload) = rest.split_first_chunk::<2>().ok_or_else(cut)?;
+            let fragment = match code & 0x03 {
+                FRAGMENT_FIRST => Fragment::First { count: number },
+                FRAGMENT_OTHER => Fragment::Block { index: number },
                 other => {
                     return Err(protocol_error(format!(
                         "a fragmentation code Zigbee does not use: {other}"
@@ -187,40 +196,44 @@ impl Frame {
             ack: control & 0x03 == APS_TYPE_ACK,
             ack_request: control & APS_ACK_REQUEST != 0,
             fragment,
-            payload: payload.to_vec(),
+            payload: Cow::Borrowed(payload),
         })
     }
 }
 
-/// `bytes` as the frames of one transmission under `header`: one data frame
-/// where it fits, else the blocks of a fragmented transmission.
+/// `bytes` as the frames of one transmission under `header`, each a view of
+/// its block: one data frame where it fits, else the blocks of a fragmented
+/// transmission.
 ///
 /// # Errors
 /// More than [`MAX_STREAM`], which is more blocks than one byte counts.
-pub fn frames(header: &Header, bytes: &[u8]) -> Result<Vec<Frame>> {
+pub fn frames<'a>(header: &Header, bytes: &'a [u8]) -> Result<Vec<Frame<'a>>> {
     if bytes.len() <= MAX_UNFRAGMENTED {
-        return Ok(vec![Frame::data(header.clone(), None, bytes)?]);
+        return Ok(vec![Frame::data(*header, None, bytes)?]);
     }
     ceiling::within(bytes.len(), MAX_STREAM, "a fragmented transmission carries")?;
-    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK)).unwrap_or(u8::MAX);
+    let count = u8::try_from(bytes.len().div_ceil(MAX_BLOCK))
+        .map_err(|e| protocol_error(format!("more blocks than one byte counts: {e}")))?;
+    // As many blocks as `count`, which is within one byte: every block has
+    // its index.
     bytes
         .chunks(MAX_BLOCK)
-        .enumerate()
-        .map(|(index, block)| {
+        .zip(0..=u8::MAX)
+        .map(|(block, index)| {
             let fragment = if index == 0 {
                 Fragment::First { count }
             } else {
-                Fragment::Block {
-                    index: u8::try_from(index).unwrap_or(u8::MAX),
-                }
+                Fragment::Block { index }
             };
-            Frame::data(header.clone(), Some(fragment), block)
+            Frame::data(*header, Some(fragment), block)
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn header() -> Header {
@@ -250,9 +263,7 @@ mod tests {
 
     #[test]
     fn a_fragmented_transmission_counts_its_blocks_in_the_first() {
-        let long: Vec<u8> = (0..250u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = transport::payload::patterned(250);
         let frames = frames(&header(), &long).expect("frames");
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].fragment, Some(Fragment::First { count: 3 }));
@@ -265,28 +276,34 @@ mod tests {
         assert_eq!(Frame::decode(&bytes).expect("decode"), frames[0]);
         let whole = super::frames(&header(), &[0; MAX_UNFRAGMENTED]).expect("whole");
         assert_eq!(whole.len(), 1);
-        assert!(whole[0].fragment.is_none());
+        assert_matches!(whole[0].fragment, None);
         assert_eq!(
             super::frames(&header(), &[]).expect("empty")[0].payload,
-            b""
+            &b""[..]
         );
     }
 
     #[test]
     fn what_the_mac_will_not_carry_is_refused() {
-        assert!(Frame::data(header(), None, &[0; MAX_UNFRAGMENTED + 1]).is_err());
+        assert_matches!(
+            Frame::data(header(), None, &[0; MAX_UNFRAGMENTED + 1]),
+            Err(_)
+        );
         let first = Some(Fragment::First { count: 1 });
-        assert!(Frame::data(header(), first, &[0; MAX_BLOCK + 1]).is_err());
-        assert!(frames(&header(), &vec![0; MAX_STREAM]).is_ok());
-        assert!(frames(&header(), &vec![0; MAX_STREAM + 1]).is_err());
+        assert_matches!(Frame::data(header(), first, &[0; MAX_BLOCK + 1]), Err(_));
+        let stream = vec![0; MAX_STREAM];
+        let most = frames(&header(), &stream).expect("the most");
+        let last = most.last().map(|frame| frame.fragment);
+        assert_eq!(last, Some(Some(Fragment::Block { index: 254 })));
+        assert_matches!(frames(&header(), &vec![0; MAX_STREAM + 1]), Err(_));
         let bytes = Frame::data(header(), first, b"x").expect("frame").encode();
-        assert!(Frame::decode(&bytes[..12]).is_err(), "cut off");
-        assert!(Frame::decode(&[0; MAX_NPDU + 1]).is_err(), "too long");
+        assert_matches!(Frame::decode(&bytes[..12]), Err(_), "cut off");
+        assert_matches!(Frame::decode(&[0; MAX_NPDU + 1]), Err(_), "too long");
         let mut bad = bytes.clone();
         bad[0] = 0x09;
-        assert!(Frame::decode(&bad).is_err(), "a command frame");
+        assert_matches!(Frame::decode(&bad), Err(_), "a command frame");
         let mut bad = bytes;
         bad[16] = 0x03;
-        assert!(Frame::decode(&bad).is_err(), "fragmentation code");
+        assert_matches!(Frame::decode(&bad), Err(_), "fragmentation code");
     }
 }
