@@ -83,8 +83,8 @@ impl Reassembly {
                 let transmission = self.transmission.as_mut().ok_or_else(|| {
                     protocol_error("a block of a transmission that did not start")
                 })?;
-                if transmission.header.counter != header.counter {
-                    return Err(protocol_error("a block under another counter"));
+                if transmission.header != header {
+                    return Err(protocol_error("a block of another transmission"));
                 }
                 let slot = transmission
                     .blocks

@@ -266,10 +266,10 @@ impl ZigbeeTransport {
             for ack in &response.acks {
                 self.radio.transmit(ack.header.destination, &ack.encode())?;
             }
-            heard = self
-                .radio
-                .receive(self.timeout)?
-                .ok_or_else(|| TransportError::retryable("the sender went quiet"))?;
+            heard = self.radio.receive(self.timeout)?.ok_or_else(|| {
+                let quiet = TransportError::retryable("the sender went quiet");
+                transport::turned::stalled(None, quiet)
+            })?;
         }
     }
 
@@ -310,6 +310,12 @@ impl Transport for ZigbeeTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one ZigBee frame carries the whole body")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "a body is put together from its fragments before it is handed over",
+        )
     }
 
     /// `target` may name a node and endpoint, `zigbee://radio/0x0000/1`,
