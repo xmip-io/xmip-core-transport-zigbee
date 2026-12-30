@@ -339,10 +339,10 @@ impl ZigbeeTransport {
     #[must_use]
     pub fn loopback() -> Self {
         let radio = Arc::new(LoopbackRadio::new());
-        let mut transport = Self::new(Arc::clone(&radio) as Arc<dyn Radio>, 0x1a2b)
-            .timing_out_after(LOOPBACK_TIMEOUT);
-        transport.loopback = Some(radio);
-        transport
+        Self {
+            loopback: Some(Arc::clone(&radio)),
+            ..Self::new(radio, 0x1a2b).timing_out_after(LOOPBACK_TIMEOUT)
+        }
     }
 }
 
